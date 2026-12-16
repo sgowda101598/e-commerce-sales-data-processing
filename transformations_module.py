@@ -82,6 +82,7 @@ def read_excel_file(spark: SparkSession, path: str, sheet: str, schema: StructTy
 
 
 def load_raw_data(spark: SparkSession, customer_path: str, products_path: str, orders_path: str):
+    # Bronze Layer: Ingest source files exactly as-is without mutating raw values
     try:
         cust_df = clean_column_names(read_excel_file(spark, customer_path, "Worksheet", CUSTOMER_SCHEMA))
         prod_df = clean_column_names(
@@ -111,7 +112,35 @@ def enrich_customers(cust_df: DataFrame) -> DataFrame:
     clean_name = F.regexp_replace(clean_name, r"(?<=[A-Za-zÀ-ÿ])\s+(?=[a-zà-ÿ])", "")
     clean_name = F.trim(F.regexp_replace(clean_name, r"\s+", " "))
 
-    return (
+    # Silver QA Remediation (TC-16):
+    # Customer.xlsx contains 135 corrupt phone rows ('#ERROR!', '#VALUE!', negative numbers)
+    # and 727 rows with extensions/symbols/country codes failing 9-10 digit format.
+    # Cleaning in Silver only (preserving raw Bronze data):
+    # 1. Map null, blank, '#' error, or negative '-' phone values to 'Unknown'.
+    # 2. Strip trailing extensions (x1234 / ext 123) and non-digit symbols, strip leading '1' on 11-digit
+    #    US numbers, and default any remaining non-9/10-digit values to 'Unknown'.
+    has_phone = "phone" in cust_df.columns
+    if has_phone:
+        raw_phone = F.trim(F.col("phone").cast("string"))
+        is_corrupt_phone = (
+            raw_phone.isNull()
+            | (raw_phone == "")
+            | raw_phone.contains("#")
+            | raw_phone.startswith("-")
+        )
+        phone_no_ext = F.regexp_replace(raw_phone, r"(?i)(ext\.?|x)\s*\d+$", "")
+        digits_only = F.regexp_replace(phone_no_ext, r"[^0-9]", "")
+        normalized_digits = F.when(
+            (F.length(digits_only) == 11) & digits_only.startswith("1"),
+            F.substring(digits_only, 2, 10),
+        ).otherwise(digits_only)
+        clean_phone_expr = (
+            F.when(is_corrupt_phone, F.lit("Unknown"))
+             .when(normalized_digits.rlike(r"^\d{9,10}$"), normalized_digits)
+             .otherwise(F.lit("Unknown"))
+        )
+
+    df_out = (
         cust_df
         .filter(F.col("customer_id").isNotNull())
         .withColumn("customer_id", F.trim(F.col("customer_id")))
@@ -121,8 +150,12 @@ def enrich_customers(cust_df: DataFrame) -> DataFrame:
              .otherwise(F.initcap(clean_name))
         )
         .withColumn("country", F.coalesce(F.trim(F.col("country")), F.lit("Unknown")))
-        .dropDuplicates(["customer_id"])
     )
+
+    if has_phone:
+        df_out = df_out.withColumn("phone", clean_phone_expr)
+
+    return df_out.dropDuplicates(["customer_id"])
 
 
 def enrich_products(prod_df: DataFrame) -> DataFrame:
